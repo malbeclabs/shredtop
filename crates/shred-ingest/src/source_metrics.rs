@@ -222,8 +222,6 @@ impl SourceMetrics {
         })
     }
 
-    /// Record a per-slot decode outcome from the shred decoder.
-    /// The log is bounded to SLOT_LOG_CAP entries; the oldest entry is dropped when full.
     /// Lower the logged FEC-recovered count of `slot` by one: the original
     /// of a rebuilt shred arrived after the slot was logged.
     pub fn unrecover_logged(&self, slot: u64) {
@@ -233,6 +231,8 @@ impl SourceMetrics {
         }
     }
 
+    /// Record a per-slot decode outcome from the shred decoder.
+    /// The log is bounded to SLOT_LOG_CAP entries; the oldest entry is dropped when full.
     pub fn push_slot_stats(&self, stats: SlotStats) {
         let mut log = self.slot_log.lock().unwrap();
         if log.len() >= SLOT_LOG_CAP {

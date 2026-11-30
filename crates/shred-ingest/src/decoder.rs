@@ -576,12 +576,14 @@ impl SlotState {
             && self.entry_buf.len() <= MAX_PREPEND_BYTES
     }
 
-    /// Stop waiting for the FEC set in `hold_for_set` once it is rebuilt or
-    /// complete (`set_done`), or once a later set shows up: by then its
-    /// coding shreds have had their chance. Returns true if released.
+    /// Stop waiting for the FEC set in `hold_for_set` once it, or a later
+    /// set, is rebuilt or complete (`set_done`). A later set being done means
+    /// the held set's coding shreds have had their chance; a later set's shred
+    /// alone does not, since its coding may still be on the way. Returns true
+    /// if released.
     fn release_hold(&mut self, fec_set_index: u32, set_done: bool) -> bool {
         match self.hold_for_set {
-            Some(held) if fec_set_index > held || (fec_set_index == held && set_done) => {
+            Some(held) if set_done && fec_set_index >= held => {
                 self.hold_for_set = None;
                 true
             }
@@ -843,6 +845,19 @@ impl ShredDecoder {
                 None => continue,
             };
 
+            // A shred from a newer slot: older slots stop waiting for FEC.
+            // This comes before expiry below, so a held slot is read before
+            // it can be dropped.
+            while let Some(s) = held_slots.first().copied().filter(|&s| s < slot) {
+                held_slots.remove(&s);
+                if let Some(state) = slots.get_mut(&s) {
+                    if state.hold_for_set.take().is_some() {
+                        state.flush_contiguous();
+                        self.decode_slot(state, s, decode_start);
+                    }
+                }
+            }
+
             // Guard against corrupted shreds with garbage slot values.
             // A jump larger than MAX_SLOT_JUMP would poison highest_slot and
             // cause all subsequent real shreds to fail the expiry check below,
@@ -892,17 +907,6 @@ impl ShredDecoder {
 
             let now = metrics::now_ns();
             let recv_ns = raw_shred.recv_timestamp_ns;
-
-            // A shred from a newer slot: older slots stop waiting for FEC.
-            while let Some(s) = held_slots.first().copied().filter(|&s| s < slot) {
-                held_slots.remove(&s);
-                if let Some(state) = slots.get_mut(&s) {
-                    if state.hold_for_set.take().is_some() {
-                        state.flush_contiguous();
-                        self.decode_slot(state, s, decode_start);
-                    }
-                }
-            }
 
             // ── Coding shred path ────────────────────────────────────────────
             if let Some(code_info) = parse_coding_header(&raw_shred.data) {
@@ -1082,8 +1086,8 @@ impl ShredDecoder {
         true
     }
 
-    /// After new data reached a slot: count it as complete once every shred
-    /// is in, then decode what can be decoded and send it on.
+    /// After new data reached a slot: decode what can be decoded and send it
+    /// on, then count the slot as complete once every shred is in.
     fn decode_slot(&self, state: &mut SlotState, slot: u64, decode_start: u64) {
         let txs = state.try_deserialize();
         self.metrics
@@ -2568,6 +2572,71 @@ mod tests {
         assert!(!ids.is_empty());
         assert_eq!(m.fec_recovered_shreds.load(Relaxed), 1);
         assert_eq!(m.slots_complete.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn test_agave_slot_hold_outlasts_early_later_set_shred() {
+        // Shred 0 is lost. A shred of set 32 arriving before set 0's coding
+        // must not end the wait: set 0 can still be rebuilt.
+        let shreds = agave_shreds();
+        let (all, _) = decode_ids(&shreds);
+        let mut stream: Vec<Vec<u8>> = set_shreds(&shreds, 0, true).into_iter().skip(1).collect();
+        stream.push(set_shreds(&shreds, 32, true).remove(0));
+        stream.extend(set_shreds(&shreds, 0, false));
+        stream.extend(
+            shreds
+                .iter()
+                .filter(|s| shred_slot_index(s).unwrap().2 != 0)
+                .cloned(),
+        );
+        let (ids, m) = decode_ids(&stream);
+        assert_eq!(ids, all);
+        assert_eq!(m.fec_recovered_shreds.load(Relaxed), 1);
+        assert_eq!(m.slots_complete.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn test_agave_slot_hold_outlasts_data_before_coding() {
+        // Shred 0 is lost and the feed sends every data shred before any
+        // coding shred: the wait lasts until set 0's coding rebuilds it.
+        let shreds = agave_shreds();
+        let (all, _) = decode_ids(&shreds);
+        let mut stream: Vec<Vec<u8>> = shreds
+            .iter()
+            .filter(|s| is_data(s) && shred_slot_index(s).unwrap().1 != 0)
+            .cloned()
+            .collect();
+        stream.extend(shreds.iter().filter(|s| !is_data(s)).cloned());
+        let (ids, m) = decode_ids(&stream);
+        assert_eq!(ids, all);
+        assert_eq!(m.fec_recovered_shreds.load(Relaxed), 1);
+        assert_eq!(m.slots_complete.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn test_agave_slot_held_slot_decodes_before_expiry() {
+        // Join inside the slot's last set with its coding lost, so the slot
+        // is held. The next shred comes from a slot past the expiry distance:
+        // the held slot must be read before it is dropped, as it is when the
+        // next slot is just inside that distance.
+        let shreds = agave_shreds();
+        let joined: Vec<Vec<u8>> = set_shreds(&shreds, 96, true).into_iter().skip(1).collect();
+        let next_slot = |ahead: u64| {
+            let mut s = set_shreds(&shreds, 0, false).remove(0);
+            s[SLOT_OFF..SLOT_OFF + 8].copy_from_slice(&(TEST_SLOT + ahead).to_le_bytes());
+            s
+        };
+        let with = |ahead: u64| {
+            let mut stream = joined.clone();
+            stream.push(next_slot(ahead));
+            let (ids, m) = decode_ids(&stream);
+            assert_eq!(m.slots_complete.load(Relaxed), 1, "{ahead} ahead");
+            assert_eq!(m.slots_dropped.load(Relaxed), 0, "{ahead} ahead");
+            ids
+        };
+        let inside = with(SLOT_EXPIRY_DISTANCE);
+        assert!(!inside.is_empty());
+        assert_eq!(with(SLOT_EXPIRY_DISTANCE + 1), inside);
     }
 
     #[test]
