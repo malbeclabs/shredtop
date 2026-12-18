@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 
 use crate::decoder::DecodedTx;
 use crate::metrics;
-use crate::shred_race::ShredRaceTracker;
+use crate::shred_race::{RaceMode, ShredRaceTracker};
 use crate::source_metrics::SourceMetrics;
 
 // ---------------------------------------------------------------------------
@@ -295,7 +295,15 @@ impl TxSource for UnicastTxSource {
                     race_tx,
                     capture_tx,
                 )
-                .expect("failed to create unicast receiver");
+                .unwrap_or_else(|e| {
+                    // Usually another program holds the port. shredtop does not
+                    // share unicast ports on purpose; see README, "Running
+                    // beside another listener on the same port".
+                    panic!(
+                        "unicast source {name}: cannot bind {addr}:{port}: {e} \
+                         (is another program listening on this port?)"
+                    )
+                });
                 receiver.run().expect("unicast receiver crashed");
             })
             .expect("failed to spawn unicast recv thread");
@@ -396,6 +404,8 @@ pub struct FanInSource {
     /// Optional leader schedule cache. When set, publisher IP stats are restricted
     /// to shreds whose source IP is the scheduled slot leader.
     pub leader_cache: Option<Arc<LeaderCache>>,
+    /// How the shred race matches arrivals across sources.
+    pub race_mode: RaceMode,
 }
 
 impl FanInSource {
@@ -404,6 +414,7 @@ impl FanInSource {
             sources: Vec::new(),
             filter_programs: Vec::new(),
             leader_cache: None,
+            race_mode: RaceMode::default(),
         }
     }
 
@@ -426,7 +437,8 @@ impl FanInSource {
         let mut all_metrics: Vec<Arc<SourceMetrics>> = Vec::new();
 
         let shred_source_count = self.sources.iter().filter(|(s, _)| !s.is_rpc()).count();
-        let race_tracker = ShredRaceTracker::new(shred_source_count, self.leader_cache);
+        let race_tracker =
+            ShredRaceTracker::new(shred_source_count, self.leader_cache, self.race_mode);
 
         // Parse filter programs once at start time; shared across relay threads.
         let filter_set: Arc<HashSet<Pubkey>> = Arc::new(

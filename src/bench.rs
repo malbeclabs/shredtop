@@ -9,7 +9,8 @@ use chrono::Utc;
 use serde::Serialize;
 use shred_ingest::source_metrics::SlotStats;
 use shred_ingest::{
-    DecodedTx, FanInSource, IpSnapshot, LeaderCache, ShredPairSnapshot, SourceMetricsSnapshot,
+    DecodedTx, FanInSource, IpSnapshot, LeaderCache, RaceMode, ShredPairSnapshot,
+    SourceMetricsSnapshot,
 };
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -20,7 +21,11 @@ use crate::monitor::build_source;
 
 #[derive(Debug, Serialize)]
 pub struct BenchReport {
+    /// `shredtop --version` of the binary that produced this report.
+    pub shredtop_version: &'static str,
     pub duration_secs: u64,
+    /// `pairwise` or `all-sources`; see `RaceMode`.
+    pub race_mode: &'static str,
     pub sources: Vec<SourceReport>,
     pub shred_race: Vec<ShredPairSnapshot>,
     pub publisher_ips: Vec<IpSnapshot>,
@@ -54,7 +59,12 @@ pub struct SourceReport {
     pub slot_breakdown: Vec<SlotStats>,
 }
 
-pub fn run(config: &ProbeConfig, duration_secs: u64, output: Option<PathBuf>) -> Result<()> {
+pub fn run(
+    config: &ProbeConfig,
+    duration_secs: u64,
+    output: Option<PathBuf>,
+    race_mode: Option<RaceMode>,
+) -> Result<()> {
     if config.sources.is_empty() {
         anyhow::bail!(
             "no sources configured — run `shredtop init > probe.toml` to create a config"
@@ -69,6 +79,7 @@ pub fn run(config: &ProbeConfig, duration_secs: u64, output: Option<PathBuf>) ->
 
     let mut fan_in = FanInSource::new();
     fan_in.filter_programs = config.filter_programs.clone();
+    fan_in.race_mode = race_mode.unwrap_or(config.race_mode);
     fan_in.leader_cache = config
         .leader_filter
         .as_ref()
@@ -103,10 +114,15 @@ pub fn run(config: &ProbeConfig, duration_secs: u64, output: Option<PathBuf>) ->
     let elapsed_secs = start.elapsed().as_secs_f64();
     let snapshots: Vec<SourceMetricsSnapshot> = all_metrics.iter().map(|m| m.snapshot()).collect();
 
+    // Slower feeds will not deliver anymore: credit publisher wins for
+    // shreds still waiting on them before reading the IP table.
+    race_tracker.settle_pending();
     let race_snaps = race_tracker.snapshots();
 
     let report = BenchReport {
+        shredtop_version: env!("SHREDTOP_VERSION"),
         duration_secs,
+        race_mode: race_tracker.mode().as_str(),
         sources: snapshots
             .iter()
             .map(|s| source_report(s, elapsed_secs))
@@ -119,7 +135,10 @@ pub fn run(config: &ProbeConfig, duration_secs: u64, output: Option<PathBuf>) ->
 
     // Formatted human-readable report — stderr if --output, stdout otherwise
     let time_str = Utc::now().format("%Y-%m-%d %H:%M:%S UTC").to_string();
-    let header_title = format!(" SHREDTOP BENCH REPORT  {}s  {} ", duration_secs, time_str);
+    let header_title = format!(
+        " SHREDTOP BENCH REPORT  {}s  {}  v{} ",
+        duration_secs, time_str, report.shredtop_version
+    );
     let width = 100;
     let report_lines = format_report(&report, &header_title, width);
 
@@ -157,6 +176,15 @@ fn format_report(report: &BenchReport, header_title: &str, width: usize) -> Vec<
 
     // SHRED RACE section
     lines.push(color::bold("SHRED RACE  validator \u{2192} this machine:"));
+    lines.push(color::dim(&format!(
+        "  mode: {}  ({})",
+        report.race_mode,
+        if report.race_mode == RaceMode::AllSources.as_str() {
+            "only shreds every source delivered"
+        } else {
+            "each pair over the shreds both sources delivered"
+        }
+    )));
     lines.push(String::new());
 
     let has_race = !report.shred_race.is_empty();
@@ -166,8 +194,8 @@ fn format_report(report: &BenchReport, header_title: &str, width: usize) -> Vec<
         ));
     } else {
         lines.push(color::bold(&format!(
-            "  {:<22}  {:>7}  {:>9}  {:>10}  {:>9}  {:>9}",
-            "CONTENDER", "WIN%", "RACES", "FASTER BY", "LEAD p50", "LEAD p95",
+            "  {:<22}  {:>7}  {:>9}  {:>10}  {:>9}  {:>9}  {:>7}",
+            "CONTENDER", "WIN%", "RACES", "FASTER BY", "LEAD p50", "LEAD p95", "RACED%",
         )));
         lines.push(color::dim(&format!("  {}", "-".repeat(width - 2))));
 
@@ -177,10 +205,28 @@ fn format_report(report: &BenchReport, header_title: &str, width: usize) -> Vec<
         for p in &pairs {
             let a_pct = p.a_win_pct;
             let b_pct = 100.0 - a_pct;
-            let (faster, f_pct, slower, s_pct) = if a_pct >= b_pct {
-                (p.source_a, a_pct, p.source_b, b_pct)
+            let (faster, f_pct, f_raced, slower, s_pct, s_raced) = if a_pct >= b_pct {
+                (
+                    p.source_a,
+                    a_pct,
+                    p.a_raced_pct,
+                    p.source_b,
+                    b_pct,
+                    p.b_raced_pct,
+                )
             } else {
-                (p.source_b, b_pct, p.source_a, a_pct)
+                (
+                    p.source_b,
+                    b_pct,
+                    p.b_raced_pct,
+                    p.source_a,
+                    a_pct,
+                    p.a_raced_pct,
+                )
+            };
+            let raced_str = |v: Option<f64>| {
+                v.map(|v| format!("{:.0}%", v))
+                    .unwrap_or_else(|| "\u{2014}".into())
             };
             let avg_str = p
                 .lead_mean_us
@@ -196,17 +242,24 @@ fn format_report(report: &BenchReport, header_title: &str, width: usize) -> Vec<
                 .unwrap_or_else(|| "\u{2014}".into());
 
             lines.push(color::green(&format!(
-                "  {:<22}  {:>6.1}%  {:>9}  {:>10}  {:>9}  {:>9}",
+                "  {:<22}  {:>6.1}%  {:>9}  {:>10}  {:>9}  {:>9}  {:>7}",
                 faster,
                 f_pct,
                 format_num(p.total_matched),
                 avg_str,
                 p50_str,
                 p95_str,
+                raced_str(f_raced),
             )));
             lines.push(color::dim(&format!(
-                "  {:<22}  {:>6.1}%  {:>9}  {:>10}  {:>9}  {:>9}",
-                slower, s_pct, "\u{2014}", "\u{2014}", "\u{2014}", "\u{2014}",
+                "  {:<22}  {:>6.1}%  {:>9}  {:>10}  {:>9}  {:>9}  {:>7}",
+                slower,
+                s_pct,
+                "\u{2014}",
+                "\u{2014}",
+                "\u{2014}",
+                "\u{2014}",
+                raced_str(s_raced),
             )));
         }
     }
@@ -233,6 +286,9 @@ fn format_report(report: &BenchReport, header_title: &str, width: usize) -> Vec<
     lines.push(color::dim(&thin));
     lines.push(color::dim(
         "LEAD = kernel SO_TIMESTAMPNS delta between feeds  p50/p95 = percentiles  RACES = matched (slot,idx) pairs",
+    ));
+    lines.push(color::dim(
+        "RACED% = share of that source's shreds that took part in this pair's races (low = the pair covers only part of its traffic)",
     ));
     lines.push(String::new());
 

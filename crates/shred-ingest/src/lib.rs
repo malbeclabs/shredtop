@@ -24,7 +24,7 @@ pub use jito_source::JitoShredstreamSource;
 pub use leader_cache::LeaderCache;
 pub use receiver::{CaptureEvent, ShredReceiver};
 pub use rpc_source::RpcSource;
-pub use shred_race::{IpSnapshot, ShredPairSnapshot, ShredRaceTracker};
+pub use shred_race::{IpSnapshot, RaceMode, ShredPairSnapshot, ShredRaceTracker};
 pub use source::{start_source, SourceConfig};
 pub use source_metrics::{SlotOutcome, SlotStats, SourceMetrics, SourceMetricsSnapshot};
 pub use thor_source::ThorTxSource;

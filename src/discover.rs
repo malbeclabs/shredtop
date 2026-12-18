@@ -362,6 +362,7 @@ pub fn run(config: &ProbeConfig, config_path: &Path) -> Result<()> {
         let cfg = ProbeConfig {
             sources: sources_to_write,
             filter_programs: Vec::new(),
+            race_mode: shred_ingest::RaceMode::default(),
             capture: capture_cfg,
             metrics: crate::config::MetricsConfig::default(),
             leader_filter: None,

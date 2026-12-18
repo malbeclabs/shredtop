@@ -38,7 +38,7 @@ pub struct CaptureEvent {
     pub dst_ip: [u8; 4],
     pub dst_port: u16,
     pub payload: Vec<u8>,
-    /// Source IPv4 in network byte order (big-endian u32). Zero if unavailable.
+    /// Source IPv4 as `u32::from(Ipv4Addr)`. Zero if unavailable.
     pub src_ip: u32,
 }
 
@@ -484,8 +484,7 @@ impl ShredReceiver {
                 // CLOCK_REALTIME so lead time comparisons are on the same clock.
                 let ts = kernel_ts(&msgs[i].msg_hdr).unwrap_or_else(metrics::now_realtime_ns);
 
-                // Source IP: sin_addr.s_addr is already big-endian (network byte order).
-                let src_ip = src_addrs[i].sin_addr.s_addr;
+                let src_ip = sockaddr_ipv4(&src_addrs[i]);
 
                 // Shred race: parse (slot, shred_index) from the shred header.
                 // Layout: bytes 65–72 = slot (u64 LE), 73–76 = shred_index (u32 LE).
@@ -873,6 +872,17 @@ fn detect_heartbeat_port(_interface: &str) -> Option<u16> {
     None
 }
 
+/// Sender IPv4 from a `sockaddr_in`, as `u32::from(Ipv4Addr)`.
+///
+/// `s_addr` holds the address in network byte order, so on a little-endian
+/// host its raw `u32` value is byte-reversed: 67.209.53.15 reads back as
+/// 15.53.209.67. Everything downstream (publisher table, leader filter)
+/// expects the `u32::from(Ipv4Addr)` form, so convert here.
+#[cfg(target_os = "linux")]
+fn sockaddr_ipv4(sin: &libc::sockaddr_in) -> u32 {
+    u32::from_be(sin.sin_addr.s_addr)
+}
+
 /// Extract the kernel receive timestamp from a recvmmsg control message.
 ///
 /// SO_TIMESTAMPNS makes the kernel deliver a `struct timespec` in a
@@ -894,4 +904,63 @@ fn kernel_ts(hdr: &libc::msghdr) -> Option<u64> {
         cmsg = unsafe { libc::CMSG_NXTHDR(hdr, cmsg) };
     }
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    #[test]
+    fn sockaddr_ipv4_keeps_octet_order() {
+        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        // What the kernel writes: the octets in wire order.
+        sin.sin_addr.s_addr = u32::from_ne_bytes([67, 209, 53, 15]);
+        let ip = Ipv4Addr::from(sockaddr_ipv4(&sin));
+        assert_eq!(ip, Ipv4Addr::new(67, 209, 53, 15));
+    }
+
+    /// End to end through the real recvmmsg loop: send a shred-sized packet
+    /// from 127.0.0.2 and check the race arrival carries 127.0.0.2, not the
+    /// byte-reversed 2.0.0.127.
+    #[test]
+    fn unicast_receiver_reports_sender_ip() {
+        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (race_tx, race_rx) = crossbeam_channel::bounded(16);
+        let metrics = SourceMetrics::new("ip-test", false);
+        let mut rx = ShredReceiver::new_generic_unicast(
+            "127.0.0.1",
+            0,
+            tx,
+            metrics,
+            None,
+            Some(race_tx),
+            None,
+        )
+        .expect("bind");
+        let port = rx
+            .socket
+            .local_addr()
+            .unwrap()
+            .as_socket_ipv4()
+            .unwrap()
+            .port();
+        std::thread::spawn(move || {
+            let _ = rx.run();
+        });
+
+        let sender = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0))
+            .expect("bind 127.0.0.2");
+        let mut pkt = vec![0u8; 1228];
+        pkt[64] = 0xa5; // legacy data shred variant, passes the receiver's sanity check
+        let arrival = loop {
+            sender
+                .send_to(&pkt, SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+                .unwrap();
+            if let Ok(a) = race_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                break a;
+            }
+        };
+        assert_eq!(Ipv4Addr::from(arrival.src_ip), Ipv4Addr::new(127, 0, 0, 2));
+    }
 }

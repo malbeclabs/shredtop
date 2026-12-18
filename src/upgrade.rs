@@ -10,9 +10,21 @@ const RELEASES_API: &str = "https://api.github.com/repos/malbeclabs/shredtop/rel
 const DOWNLOAD_URL: &str =
     "https://github.com/malbeclabs/shredtop/releases/download/{tag}/shredtop";
 
+/// `"v2.1.1"` or `"2.1.1"` → `(2, 1, 1)`. `None` for anything else, such as
+/// a pre-release suffix, so an unexpected tag falls back to the old behaviour.
+fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
+    let mut it = s.strip_prefix('v').unwrap_or(s).split('.');
+    let v = (
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    );
+    it.next().is_none().then_some(v)
+}
+
 pub fn run() -> Result<()> {
     let current = env!("CARGO_PKG_VERSION");
-    println!("Current:  v{}", current);
+    println!("Current:  v{}", env!("SHREDTOP_VERSION"));
     print!("Latest:   ");
     io::stdout().flush()?;
 
@@ -29,6 +41,20 @@ pub fn run() -> Result<()> {
     if tag == format!("v{}", current) {
         println!("{}", color::green("Already up to date."));
         return Ok(());
+    }
+    // A build from main can be ahead of the latest release; never replace it
+    // with an older binary.
+    if let (Some(have), Some(latest_v)) = (parse_version(current), parse_version(&tag)) {
+        if latest_v <= have {
+            println!(
+                "{}",
+                color::green(&format!(
+                    "This build is newer than the latest release ({}); nothing to do.",
+                    tag
+                ))
+            );
+            return Ok(());
+        }
     }
 
     println!("{}", color::cyan(&format!("Upgrading to {}...", tag)));
@@ -217,4 +243,21 @@ fn fetch_via_git_ls_remote() -> Result<String, String> {
         }
     }
     Err("no releases published yet".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn parses_tags_and_compares_numerically() {
+        assert_eq!(parse_version("v2.1.1"), Some((2, 1, 1)));
+        assert_eq!(parse_version("2.2.0"), Some((2, 2, 0)));
+        assert!(parse_version("v2.10.0") > parse_version("v2.9.9"));
+        assert!(parse_version("v2.1.1") < parse_version("2.2.0"));
+        assert_eq!(parse_version("v2.2"), None);
+        assert_eq!(parse_version("v2.2.0-rc1"), None);
+        assert_eq!(parse_version("v2.2.0.1"), None);
+        assert_eq!(parse_version(""), None);
+    }
 }
