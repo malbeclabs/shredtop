@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use shred_ingest::RaceMode;
 use std::path::Path;
 
 /// Top-level probe configuration.
@@ -15,6 +16,11 @@ pub struct ProbeConfig {
     /// RPC-tier sources (rpc, geyser, jito-grpc) are always exempt.
     #[serde(default)]
     pub filter_programs: Vec<String>,
+    /// How the shred race matches arrivals across sources.
+    /// `"pairwise"` (default): each pair of sources over the shreds both delivered.
+    /// `"all-sources"`: only shreds every shred source delivered (behaviour before 2.2.0).
+    #[serde(default)]
+    pub race_mode: RaceMode,
     /// Raw shred capture configuration. Omit to disable capture.
     #[serde(default)]
     pub capture: Option<CaptureConfig>,
@@ -181,6 +187,7 @@ impl ProbeConfig {
     pub fn default_example() -> Self {
         Self {
             filter_programs: Vec::new(),
+            race_mode: RaceMode::default(),
             capture: None,
             metrics: MetricsConfig::default(),
             leader_filter: None,
@@ -226,5 +233,35 @@ impl ProbeConfig {
                 },
             ],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn race_mode_defaults_to_pairwise() {
+        let cfg: ProbeConfig = toml::from_str("").unwrap();
+        assert_eq!(cfg.race_mode, RaceMode::Pairwise);
+    }
+
+    #[test]
+    fn race_mode_all_sources_parses() {
+        let cfg: ProbeConfig = toml::from_str(r#"race_mode = "all-sources""#).unwrap();
+        assert_eq!(cfg.race_mode, RaceMode::AllSources);
+        assert!(toml::from_str::<ProbeConfig>(r#"race_mode = "all""#).is_err());
+    }
+
+    #[test]
+    fn race_mode_survives_a_written_config() {
+        // `discover` and `init` write configs with toml::to_string_pretty. The
+        // key must land at the top level, not inside the last [[sources]] table.
+        let mut cfg = ProbeConfig::default_example();
+        cfg.race_mode = RaceMode::AllSources;
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let back: ProbeConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.race_mode, RaceMode::AllSources, "{text}");
+        assert_eq!(back.sources.len(), 3);
     }
 }

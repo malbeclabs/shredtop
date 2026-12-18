@@ -6,7 +6,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[clap(
     name = "shredtop",
-    version,
+    version = env!("SHREDTOP_VERSION"),
     about = "Solana shred feed latency benchmark\n\nMeasures how many milliseconds ahead of confirmed RPC your DoubleZero or Jito ShredStream feed delivers transactions.\n\nQuick start:\n  shredtop discover          # detect feeds, write probe.toml\n  shredtop service start     # start background collection\n  shredtop monitor           # open live dashboard",
     long_about = None
 )]
@@ -56,6 +56,12 @@ pub enum Commands {
         /// Write JSON report to this file (default: stdout)
         #[clap(long)]
         output: Option<PathBuf>,
+
+        /// How shreds are matched into races: `pairwise` compares each pair of
+        /// sources over the shreds both delivered; `all-sources` counts only
+        /// shreds every source delivered. Overrides `race_mode` in probe.toml.
+        #[clap(long, value_parser = parse_race_mode)]
+        race_mode: Option<shred_ingest::RaceMode>,
     },
 
     /// Print an example probe.toml to stdout
@@ -111,6 +117,17 @@ pub enum Commands {
         #[clap(long, default_value = crate::run::DEFAULT_LOG)]
         log: std::path::PathBuf,
     },
+}
+
+fn parse_race_mode(s: &str) -> std::result::Result<shred_ingest::RaceMode, String> {
+    match s {
+        "pairwise" => Ok(shred_ingest::RaceMode::Pairwise),
+        "all-sources" => Ok(shred_ingest::RaceMode::AllSources),
+        _ => Err(format!(
+            "unknown race mode '{}': expected pairwise or all-sources",
+            s
+        )),
+    }
 }
 
 fn parse_feed_mapping(s: &str) -> std::result::Result<(std::net::Ipv4Addr, String), String> {

@@ -45,6 +45,7 @@ rpc                     —           —    —      390  baseline          —
   - [Kernel timestamping](#kernel-timestamping)
   - [Why CLOCK_REALTIME on both sides](#why-clock_realtime-on-both-sides)
   - [The race processing pipeline](#the-race-processing-pipeline)
+  - [Which shreds are raced](#which-shreds-are-raced)
   - [Pairwise win recording](#pairwise-win-recording)
   - [Publisher IP tracking](#publisher-ip-tracking)
   - [Leader slot filter](#leader-slot-filter)
@@ -74,6 +75,13 @@ curl -fsSL https://github.com/malbeclabs/shredtop/releases/latest/download/shred
 shredtop upgrade           # download and install the latest release binary
 shredtop upgrade --source  # pull latest from GitHub and rebuild from source
 ```
+
+**Check which build you run:** `shredtop --version` prints the version and the
+git commit it was built from, for example `shredtop 2.2.0 (a6d0883c1f2e)`.
+`-dirty` after the commit means the build had uncommitted changes; `unknown`
+means it was built outside a git checkout. Include this line when you share
+benchmark results; `shredtop bench` also writes it to the report as
+`shredtop_version`.
 
 ---
 
@@ -107,6 +115,15 @@ shredtop service uninstall   # stop, disable, and remove the unit file
 `probe.toml` is the single configuration file for all sources, recording, and filters. `shredtop discover` writes a starter version; all optional sections are off by default.
 
 ```toml
+# ── Optional: shred race matching ────────────────────────────────────────────
+# Top-level keys like this one must come before the first [[sources]] table;
+# placed after it, TOML attaches them to that source and they are ignored.
+#
+# race_mode = "pairwise"      # default: each pair of feeds is compared over the
+#                             # shreds both of them delivered
+# race_mode = "all-sources"   # only shreds every shred feed delivered
+#                             # (the only behaviour before 2.2.0)
+
 # ── Shred feeds ──────────────────────────────────────────────────────────────
 
 [[sources]]
@@ -196,7 +213,7 @@ url = "http://127.0.0.1:8899"
 |--------|-------------|
 | `shred` | Raw UDP multicast shred feed (DZ or Jito ShredStream relay). Requires `multicast_addr`, `port`, `interface`. |
 | `turbine` | Solana turbine retransmit tree via `SO_REUSEPORT`. Coexists with a running validator on the TVU port. Requires `port` (default `8002`). |
-| `unicast` | Unicast UDP forwarder — exclusive bind to `addr:port`. For relays that push shreds to you directly. |
+| `unicast` | Unicast UDP forwarder — exclusive bind to `addr:port`. For relays that push shreds to you directly. See the note below on sharing the port. |
 | `rpc` | Confirmed-transaction WebSocket subscription (`logsSubscribe`). Requires `url`. |
 | `geyser` | Yellowstone gRPC (Triton, Helius, QuickNode, etc.). Requires `url`; `x_token` optional. Acts as RPC baseline. |
 | `jito-grpc` | Jito ShredStream proxy gRPC. Requires `url` (e.g. `http://127.0.0.1:9999`). Acts as RPC baseline. |
@@ -204,6 +221,15 @@ url = "http://127.0.0.1:8899"
 | `arpc` | Atlas RPC. |
 | `thor` | Thor. |
 | `jetstream` | Jetstream. |
+
+**Running beside another listener on the same port (`unicast`).** shredtop
+binds `unicast` ports without `SO_REUSEPORT`, so it fails to start while
+another program (your own capture tool, a bot) holds the port. This is on
+purpose: with `SO_REUSEPORT` the kernel splits unicast datagrams between the
+sockets, so each program would see only part of the feed and both sets of
+numbers would be wrong. To benchmark, either stop the other listener for the
+run, or ask the provider to send a second copy of the feed to another port
+and point shredtop at that port.
 
 ### Optional per-source fields
 
@@ -236,6 +262,8 @@ Reads the last line from `/var/log/shredtop.jsonl` and prints a static one-shot 
 | `FASTER BY` | Mean lead time of the winner over the loser |
 | `LEAD p50` | Median per-shred advantage |
 | `LEAD p95` | 95th-percentile advantage |
+
+Which shreds count as matched depends on `race_mode`; see [Which shreds are raced](#which-shreds-are-raced).
 
 **Per-source feed table** — with a baseline source:
 
@@ -434,21 +462,41 @@ ShredReceiver hot loop (per feed)
   │     On first arrival for (slot, idx):
   │       insert { arrivals: [(source, recv_ns, src_ip)], expected: N }
   │
-  │     On subsequent arrivals:
+  │     On subsequent arrivals (one per feed; repeats from a feed are ignored):
+  │       pairwise mode: record this feed against every feed already in arrivals[]
   │       push (source, recv_ns, src_ip) to arrivals[]
   │       if arrivals.len() == expected (all feeds delivered):
-  │         sort by recv_ns
-  │         record pairwise wins (see below)
+  │         all-sources mode: sort by recv_ns, record every pair (see below)
   │         record publisher IP win
   │
   └─► stale entries evicted every 5s (cutoff: 10s old)
 ```
 
-`expected` equals the number of shred-tier sources configured. A race result is only recorded when **all** configured shred feeds have delivered the same shred — partial deliveries produce no result and are evicted.
+`expected` equals the number of shred-tier sources configured.
+
+### Which shreds are raced
+
+`race_mode` in `probe.toml` (or `shredtop bench --race-mode`) picks the rule:
+
+| Mode | A pair `(A, B)` is compared over | Use it when |
+|------|---------------------------------|-------------|
+| `pairwise` (default) | the shreds both A and B delivered | some feeds carry only part of the traffic (a feed limited to some leaders, a partial group) |
+| `all-sources` | only the shreds **every** configured shred feed delivered | you want every pair measured on exactly the same shreds |
+
+With `all-sources`, one partial feed cuts every pair down to its subset. For
+example, a feed that carries 11 % of shreds shrinks the comparison between two
+full feeds to that 11 %, and the subset favours whichever leaders the partial
+feed carries. `pairwise` avoids that.
+
+Each pair in the JSON report carries `a_shreds_seen` / `b_shreds_seen` (distinct
+shreds each side delivered to the race tracker) and `a_raced_pct` /
+`b_raced_pct` (the pair's races as a share of that). `shredtop bench` prints
+the second as `RACED%`: a low value means the pair covers only part of that
+feed's traffic. Both are empty for the transaction-level `rpc` contender.
 
 ### Pairwise win recording
 
-When all N sources have delivered `(slot, idx)`, shredtop sorts the arrivals by `recv_ns` ascending (fastest first) and records every ordered pair:
+In `all-sources` mode, when all N sources have delivered `(slot, idx)`, shredtop sorts the arrivals by `recv_ns` ascending (fastest first) and records every ordered pair:
 
 ```
 for i in 0..N:
@@ -460,6 +508,8 @@ for i in 0..N:
         pair.record(winner.source, lead_us)
 ```
 
+In `pairwise` mode the same comparison runs as soon as the second feed of a pair delivers the shred: the earlier `recv_ns` wins, whatever order the arrivals were processed in.
+
 Pair keys are sorted alphabetically so `(edge-solana-shreds, jito-shredstream)` and `(jito-shredstream, edge-solana-shreds)` map to the same entry. `a_wins` counts wins by the alphabetically-first source; `b_wins` counts wins by the other.
 
 A `RaceReservoir` (fixed 4096-slot ring buffer, overwriting oldest on full) stores recent `lead_us` values per pair. `percentiles()` sorts the buffer and returns p50/p95/p99 at snapshot time.
@@ -469,7 +519,7 @@ A `RaceReservoir` (fixed 4096-slot ring buffer, overwriting oldest on full) stor
 Every shred arrival records the sender's IPv4 address (`src_ip` extracted from `recvmmsg msg_name`). The `PublisherTracker` maintains a `DashMap<u32, IpStats>` tracking per-IP:
 
 - `total_shreds` — all arrivals from this IP
-- `wins` — times this IP's shred won a race (i.e., was the fastest arrival)
+- `wins` — times this IP's shred was the fastest arrival. In `pairwise` mode this covers every shred at least two feeds delivered; in `all-sources` mode only shreds every feed delivered. A shred that only some feeds delivered is credited when its entry expires (10–15 s later); `shredtop bench` credits the rest at the end of the run
 - `last_seen_ns` — most recent arrival timestamp
 
 Results appear in the `publisher_ips` array in the JSONL log and in `shredtop bench` output, sorted by wins descending.
@@ -500,6 +550,14 @@ With the filter enabled, `PublisherTracker` only records arrivals where `src_ip 
 | jito-shredstream | `233.84.178.2` | `20001` |
 
 To subscribe, refer to the DoubleZero documentation for joining multicast groups over the DZ network fabric.
+
+**`edge-solana-root` (`233.84.178.16`).** This group carries only part of the
+traffic. In a 15-minute test it delivered about 11 % of shreds and no complete
+slots, so on its own it decodes almost no transactions. What it is for, and
+whether a consumer should subscribe to it alongside `edge-solana-shreds`, is
+still to be confirmed by the feed team. Until then, if you add it to a
+benchmark, keep `race_mode = "pairwise"` so it does not shrink the other
+comparisons.
 
 ---
 

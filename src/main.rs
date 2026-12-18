@@ -76,8 +76,12 @@ fn main() -> Result<()> {
         Commands::Monitor { interval } => {
             monitor::run(interval)?;
         }
-        Commands::Bench { duration, output } => {
-            bench::run(config.as_ref().unwrap(), duration, output)?;
+        Commands::Bench {
+            duration,
+            output,
+            race_mode,
+        } => {
+            bench::run(config.as_ref().unwrap(), duration, output, race_mode)?;
         }
         Commands::Run { interval, log } => {
             run::run(config.as_ref().unwrap(), interval, log)?;

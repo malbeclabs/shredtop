@@ -28,6 +28,7 @@ struct LogEntry<'a> {
     ts: u64,
     started_at: u64,
     sources: Vec<SourceSnap<'a>>,
+    race_mode: &'static str,
     shred_race: Vec<ShredPairSnapshot>,
     publisher_ips: Vec<IpSnapshot>,
 }
@@ -107,6 +108,7 @@ pub fn run(config: &ProbeConfig, interval_secs: u64, log_path: PathBuf) -> Resul
 
     let mut fan_in = FanInSource::new();
     fan_in.filter_programs = config.filter_programs.clone();
+    fan_in.race_mode = config.race_mode;
     fan_in.leader_cache = config
         .leader_filter
         .as_ref()
@@ -157,6 +159,7 @@ pub fn run(config: &ProbeConfig, interval_secs: u64, log_path: PathBuf) -> Resul
                 .zip(prev.iter())
                 .map(|(c, p)| make_snap(c, p, elapsed))
                 .collect(),
+            race_mode: race_tracker.mode().as_str(),
             shred_race: race_tracker.snapshots(),
             publisher_ips: race_tracker.ip_snapshots(),
         };
